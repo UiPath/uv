@@ -803,14 +803,24 @@ impl HashDigests {
 }
 
 /// Convert a set of [`Hashes`] into a list of [`HashDigest`]s.
+///
+/// An index may advertise MD5 or BLAKE2b next to a SHA-2 digest (Azure Artifacts' PEP 691 JSON
+/// lists MD5). Every advertised digest is then required (`ArchiveHashPolicy::with_index_hashes`),
+/// but this build computes digests with the system OpenSSL, which offers no MD5 under a FIPS
+/// provider, and the FedRAMP build has no BLAKE2b at all. Once a SHA-2 digest is required they add
+/// nothing, so they are dropped in that case; a listing with only MD5 or BLAKE2b is kept and still
+/// fails where that algorithm is unavailable.
 impl From<Hashes> for HashDigests {
     fn from(value: Hashes) -> Self {
+        let has_sha2 = value.sha256.is_some() || value.sha384.is_some() || value.sha512.is_some();
+        let md5 = value.md5.filter(|_| !has_sha2);
+        let blake2b = value.blake2b.filter(|_| !has_sha2);
         let mut digests = Vec::with_capacity(
             usize::from(value.sha512.is_some())
                 + usize::from(value.sha384.is_some())
                 + usize::from(value.sha256.is_some())
-                + usize::from(value.md5.is_some())
-                + usize::from(value.blake2b.is_some()),
+                + usize::from(md5.is_some())
+                + usize::from(blake2b.is_some()),
         );
         if let Some(sha512) = value.sha512 {
             digests.push(HashDigest::Sha512(sha512));
@@ -821,10 +831,10 @@ impl From<Hashes> for HashDigests {
         if let Some(sha256) = value.sha256 {
             digests.push(HashDigest::Sha256(sha256));
         }
-        if let Some(md5) = value.md5 {
+        if let Some(md5) = md5 {
             digests.push(HashDigest::Md5(md5));
         }
-        if let Some(blake2b) = value.blake2b {
+        if let Some(blake2b) = blake2b {
             digests.push(HashDigest::Blake2b256(blake2b));
         }
         Self::from(digests)
@@ -912,6 +922,36 @@ mod tests {
         ArchivedHashDigest, CoreMetadata, Digest, HashAlgorithm, HashDigest, HashDigests,
         HashError, Hashes, PypiFile,
     };
+
+    #[test]
+    fn weaker_digests_dropped_next_to_sha2() -> Result<(), serde_json::Error> {
+        const MD5: &str = "0123456789abcdef0123456789abcdef";
+        const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        let algorithms = |json: &str| -> Result<Vec<HashAlgorithm>, serde_json::Error> {
+            let hashes: Hashes = serde_json::from_str(json)?;
+            Ok(HashDigests::from(hashes)
+                .iter()
+                .map(HashDigest::algorithm)
+                .collect())
+        };
+
+        assert_eq!(
+            algorithms(&format!(
+                r#"{{"md5": "{MD5}", "sha256": "{SHA256}", "blake2b": "{SHA256}"}}"#
+            ))?,
+            vec![HashAlgorithm::Sha256]
+        );
+        assert_eq!(
+            algorithms(&format!(r#"{{"md5": "{MD5}"}}"#))?,
+            vec![HashAlgorithm::Md5]
+        );
+        assert_eq!(
+            algorithms(&format!(r#"{{"blake2b": "{SHA256}"}}"#))?,
+            vec![HashAlgorithm::Blake2b256]
+        );
+        Ok(())
+    }
 
     #[test]
     fn pypi_core_metadata_precedence() -> Result<(), serde_json::Error> {
@@ -1074,14 +1114,13 @@ mod tests {
         };
         let digests = HashDigests::from(hashes.clone());
 
+        // MD5 and BLAKE2b are dropped next to a SHA-2 digest (see `From<Hashes> for HashDigests`).
         assert_eq!(
             digests.as_slice(),
             [
                 HashDigest::Sha512(Digest::from_bytes([0x44; 64])),
                 HashDigest::Sha384(Digest::from_bytes([0x33; 48])),
                 HashDigest::Sha256(Digest::from_bytes([0x22; 32])),
-                HashDigest::Md5(Digest::from_bytes([0x11; 16])),
-                HashDigest::Blake2b256(Digest::from_bytes([0x55; 32])),
             ]
         );
         let mut sorted = digests.clone();
@@ -1089,14 +1128,19 @@ mod tests {
         assert_eq!(
             sorted.iter().map(HashDigest::algorithm).collect::<Vec<_>>(),
             [
-                HashAlgorithm::Md5,
                 HashAlgorithm::Sha256,
                 HashAlgorithm::Sha384,
                 HashAlgorithm::Sha512,
-                HashAlgorithm::Blake2b256,
             ]
         );
-        assert_eq!(Hashes::from(digests), hashes);
+        assert_eq!(
+            Hashes::from(digests),
+            Hashes {
+                md5: None,
+                blake2b: None,
+                ..hashes
+            }
+        );
     }
 
     #[test]
