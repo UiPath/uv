@@ -32,7 +32,7 @@ cymem==2.0.8
     #   preshed
     #   spacy
     #   thinc
-docutils==0.20.1
+docutils==0.23.1
     # via readme-renderer
 exceptiongroup==1.2.0
     # via pytest
